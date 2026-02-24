@@ -11,7 +11,7 @@ dotenv.config();
 
 const app = express();  //  tạo app
 
-const PORT = process.env.PORT || 3006;                 //  port service
+const PORT = process.env.PORT || 3006; 
 
 app.use(cors());
 

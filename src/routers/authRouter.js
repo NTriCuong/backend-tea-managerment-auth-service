@@ -2,7 +2,8 @@ import express from 'express';
 import {
   createAccount,
   updateAccountStatus,
-  changePasswordController,
+  requestOtpChangePasswordController,
+  confirmOtpChangePasswordController,
   resetPasswordDefauth,
   login,
   logout,
@@ -19,7 +20,9 @@ router.post('/',verifyAccessToken, requireAdmin, createAccount);
 router.put('/status',verifyAccessToken, requireAdmin, updateAccountStatus);
 
 // Đổi mật khẩu (user tự đổi, cần oldPassword + newPassword)
-router.post('/change-password', changePasswordController);
+router.post("/change-password/request-otp", requestOtpChangePasswordController);
+router.post("/change-password/confirm", confirmOtpChangePasswordController);
+
 
 // Reset mật khẩu về default (DH52200424)
 router.post('/reset-password', resetPasswordDefauth);

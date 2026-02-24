@@ -6,15 +6,17 @@ import {
   saveRefreshTokenToDB,
   getRefreshTokenByUserName,
   deleteRefreshTokenByUserName,
+  saveOtp,
+  getValidOtp,
+  deleteOtp,
 } from "../models/authModels.js";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import dotenv from "dotenv";
+import nodemailer from "nodemailer";
 // đọc biến môi trường từ file .env.auth
-dotenv.config({
-  path: ".env.auth",
-});
+dotenv.config();
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN;
@@ -137,51 +139,120 @@ const resetPasswordDefauth = async (req, res) => {
 };
 
 // CHANGE PASSWORD
-const changePasswordController = async (req, res) => {
-  try {
-    const { staffCode, oldPassword, newPassword, userName } = req.body;
+const transporter = nodemailer.createTransport({
+  host: "smtp.gmail.com",
+  port: 465,
+  secure: true, // 465
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+  },
+});
 
-    if (!staffCode || !oldPassword || !newPassword) {
-      return res.status(400).json({
-        message: "Thiếu staffCode, oldPassword hoặc newPassword",
-      });
+async function sendOtpEmail(to, otp) {
+  await transporter.sendMail({
+    from: process.env.MAIL_FROM,
+    to,
+    subject: "Mã OTP đổi mật khẩu",
+    text: `OTP của bạn: ${otp}. Có hiệu lực 5 phút.`,
+  });
+}
+const requestOtpChangePasswordController = async (req, res) => {
+  try {
+    const { userName, oldPassword } = req.body;
+
+    if (!userName || !oldPassword) {
+      return res
+        .status(400)
+        .json({ message: "Thiếu userName hoặc oldPassword" });
     }
 
     const accounts = await getAccountByUserName(userName);
-    if (accounts.length === 0) {
-      return res.status(404).json({
-        message: "Không tìm thấy tài khoản với User_name này",
-      });
+    if (!accounts.length) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy tài khoản với userName này" });
     }
 
     const account = accounts[0];
+    const staffCode = account.Staff_code; // ✅ lấy staffCode từ DB
+
+    if (!staffCode) {
+      return res.status(400).json({ message: "Tài khoản chưa gắn Staff_code" });
+    }
 
     const isMatch = await bcrypt.compare(oldPassword, account.Hash_password);
     if (!isMatch) {
-      return res.status(400).json({
-        message: "Mật khẩu cũ không chính xác",
-      });
+      return res.status(400).json({ message: "Mật khẩu cũ không chính xác" });
+    }
+
+    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+    // lưu OTP theo staffCode (user_code)
+    await saveOtp(staffCode, otp, expiresAt);
+
+    // gửi OTP về email (userName)
+    await sendOtpEmail(userName, otp);
+
+    return res
+      .status(200)
+      .json({ message: "Đã gửi OTP về email (hiệu lực 5 phút)" });
+  } catch (error) {
+    console.error("Error requestOtpChangePasswordController:", error);
+    return res.status(500).json({ message: "Server error: " + error.message });
+  }
+};
+
+const confirmOtpChangePasswordController = async (req, res) => {
+  try {
+    const { userName, otp, newPassword } = req.body;
+
+    if (!userName || !otp || !newPassword) {
+      return res
+        .status(400)
+        .json({ message: "Thiếu userName, otp hoặc newPassword" });
+    }
+
+    // tự tìm staffCode bằng email
+    const accounts = await getAccountByUserName(userName);
+    if (!accounts.length) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy tài khoản với userName này" });
+    }
+
+    const staffCode = accounts[0].Staff_code;
+    if (!staffCode) {
+      return res.status(400).json({ message: "Tài khoản chưa gắn Staff_code" });
+    }
+
+    const row = await getValidOtp(staffCode);
+    if (!row) {
+      return res
+        .status(400)
+        .json({ message: "OTP không tồn tại hoặc đã hết hạn" });
+    }
+
+    if (String(row.opt) !== String(otp)) {
+      return res.status(400).json({ message: "OTP không đúng" });
     }
 
     const newHashPassword = await bcrypt.hash(newPassword, 10);
     const result = await changePassword(staffCode, newHashPassword);
 
-    if (result.affectedRows === 0) {
-      return res.status(500).json({
-        message: "Đổi mật khẩu thất bại",
-      });
+    if (!result || result.affectedRows === 0) {
+      return res.status(500).json({ message: "Đổi mật khẩu thất bại" });
     }
 
-    return res.status(200).json({
-      message: "Đổi mật khẩu thành công",
-      staffCode,
-    });
+    await deleteOtp(staffCode);
+
+    return res.status(200).json({ message: "Đổi mật khẩu thành công" });
   } catch (error) {
-    console.error("Error in changePasswordController:", error);
+    console.error("Error confirmOtpChangePasswordController:", error);
     return res.status(500).json({ message: "Server error: " + error.message });
   }
 };
-
 // LOGIN
 const login = async (req, res) => {
   try {
@@ -252,59 +323,64 @@ const logout = async (req, res) => {
     return res.status(500).json({ message: "Server error: " + error.message });
   }
 };
-
+// refresh
 const refresh = async (req, res) => {
   try {
-    // Lấy refresh token từ header Authorization
-    const authHeader = req.headers["authorization"];
-    const tokenFromHeader = authHeader?.startsWith("Bearer ") // tách lấy token
-      ? authHeader.split(" ")[1]
-      : null;
-
-    const refreshToken = tokenFromHeader;
     const { userName } = req.body;
 
+    const authHeader = req.headers.authorization || "";
+    const refreshToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+
     if (!refreshToken || !userName) {
-      return res.status(400).json({
-        message: "Thiếu refresh token hoặc userName",
-      });
+      return res.status(400).json({ message: "Thiếu refresh token hoặc userName" });
     }
 
-    // Lấy refresh token hash từ DB
-    const refreshTokenHash = await getRefreshTokenByUserName(userName);
-
-    if (!refreshTokenHash || !refreshTokenHash.refresh_token) {
-      return res.status(401).json({
-        message: "Refresh token không tồn tại",
-      });
+    // Lấy refresh token hash trong DB
+    const row = await getRefreshTokenByUserName(userName);
+    if (!row?.refresh_token) {
+      return res.status(401).json({ message: "Refresh token không tồn tại" });
     }
 
-    const savedHash = refreshTokenHash.refresh_token;
-    const expiresAt = refreshTokenHash.refresh_token_expire;
-
-    //Kiểm tra refresh token hết hạn
-    if (new Date() > new Date(expiresAt)) {
-      await deleteRefreshTokenByUserName(userName); // xoá token cũ luôn
-      return res.status(401).json({
-        message: "Refresh token đã hết hạn, vui lòng đăng nhập lại",
-      });
+    // Check hết hạn
+    if (new Date() > new Date(row.refresh_token_expire)) {
+      await deleteRefreshTokenByUserName(userName);
+      return res.status(401).json({ message: "Refresh token đã hết hạn, vui lòng đăng nhập lại" });
     }
-    //So sánh refresh token từ client gửi đến và token đã hash ở db
-    const isValid = await bcrypt.compare(refreshToken, savedHash);
 
+    //So sánh refresh token
+    const isValid = await bcrypt.compare(refreshToken, row.refresh_token);
     if (!isValid) {
-      return res.status(401).json({
-        message: "Refresh token không hợp lệ",
-      });
+      return res.status(401).json({ message: "Refresh token không hợp lệ" });
     }
 
-    //Tạo access token mới
-    const newAccessToken = signAccessToken({ userName });
+    //Lấy thông tin account để nhét vào access token (CỰC QUAN TRỌNG)
+    const accounts = await getAccountByUserName(userName);
+    if (!accounts?.length) {
+      return res.status(401).json({ message: "Tài khoản không tồn tại" });
+    }
+    const account = accounts[0];
 
-    // (optional nhưng nên làm) Rotate refresh token
+    //Chặn nếu Inactive (nên có)
+    if (account.Status === "Inactive") {
+      await deleteRefreshTokenByUserName(userName);
+      return res.status(403).json({ message: "Tài khoản đã bị khóa" });
+    }
+
+    const payload = {
+      userName: account.User_name,
+      staffCode: account.Staff_code,
+      status: account.Status,
+      roleId: account.Role_id,
+      role: account.role, 
+    };
+
+    // Cấp access token mới đúng payload
+    const newAccessToken = signAccessToken(payload);
+
+    //Rotate refresh token
     const newRefreshToken = signRefreshToken();
     const newRefreshHash = await bcrypt.hash(newRefreshToken, 10);
-    const newExpireAt = new Date(Date.now() + 15 * 24 * 60 * 60 * 1000); // 15 ngày hết hạng
+    const newExpireAt = new Date(Date.now() + 15 * 24 * 60 * 60 * 1000);
 
     await saveRefreshTokenToDB(userName, newRefreshHash, newExpireAt);
 
@@ -312,19 +388,19 @@ const refresh = async (req, res) => {
       message: "Cấp access token mới thành công",
       accessToken: newAccessToken,
       refreshToken: newRefreshToken,
+      user: payload, // optional: frontend dùng luôn khỏi decode
     });
   } catch (error) {
     console.error("Error in refresh:", error);
-    return res.status(500).json({
-      message: "Server error: " + error.message,
-    });
+    return res.status(500).json({ message: "Server error: " + error.message });
   }
 };
 
 export {
   createAccount,
   updateAccountStatus,
-  changePasswordController,
+  requestOtpChangePasswordController,
+  confirmOtpChangePasswordController,
   resetPasswordDefauth,
   login,
   logout,

@@ -1,4 +1,3 @@
-import { access } from "fs";
 import pool from "../config/config.js";
 
 // tạo tài khoản
@@ -37,14 +36,7 @@ const getAccountByUserName = async (userName) => {
   );
   return rows;
 };
-// đổi mật khẩu
-const changePassword = async (staffCode, newHashPassword) => {
-  const [result] = await pool.query(
-    "UPDATE ACCOUNTS SET Hash_password = ? WHERE Staff_code = ?",
-    [newHashPassword, staffCode]
-  );
-  return result;
-};
+
 //luu refresh token
 const saveRefreshTokenToDB = async (userName, hashedRefreshToken, expireAt) => {
   const [result] = await pool.query(
@@ -71,12 +63,55 @@ const deleteRefreshTokenByUserName = async (userName) => {
   return rows[0];
 };
 
+// đổi mật khẩu, xác thực email 
+ async function saveOtp(userCode, opt, expiresAt) {
+  // giữ 1 OTP mới nhất cho mỗi user_code
+  await pool.query(`DELETE FROM password_reset_otps WHERE user_code = ?`, [userCode]);
+
+  const sql = `
+    INSERT INTO password_reset_otps (user_code, opt, expires_at)
+    VALUES (?, ?, ?)
+  `;
+  const [result] = await pool.query(sql, [userCode, opt, expiresAt]);
+  return result;
+}
+
+ async function getValidOtp(userCode) {
+  const sql = `
+    SELECT id, user_code, opt, expires_at
+    FROM password_reset_otps
+    WHERE user_code = ? AND expires_at > NOW()
+    ORDER BY id DESC
+    LIMIT 1
+  `;
+  const [rows] = await pool.query(sql, [userCode]);
+  return rows?.[0] || null;
+}
+
+ async function deleteOtp(userCode) {
+  const [result] = await pool.query(
+    `DELETE FROM password_reset_otps WHERE user_code = ?`,
+    [userCode]
+  );
+  return result;
+}
+// đổi mật khẩu theo staffCode
+const changePassword = async (staffCode, newHashPassword) => {
+  const [result] = await pool.query(
+    "UPDATE ACCOUNTS SET Hash_password = ? WHERE Staff_code = ?",
+    [newHashPassword, staffCode]
+  );
+  return result;
+};
+
+
 export {
   postAccount,
   putAccountStatus,
   getAccountByUserName,
-  changePassword,
   saveRefreshTokenToDB,
   getRefreshTokenByUserName,
   deleteRefreshTokenByUserName,
+  changePassword,
+  saveOtp, getValidOtp, deleteOtp // xử otp
 };
